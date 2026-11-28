@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Lista e aplica os wallpapers locais do Wallpaper Engine no Hyprland."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+UNIT = "wallpaper-cli.service"
+
+
+def config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "wallpaper"
+
+
+def validate_id(ident, items):
+    if ident not in items:
+        raise RuntimeError(f"Wallpaper '{ident}' não encontrado. Use 'wallpaper list' para ver os disponíveis.")
+
+
+def set_default(ident, items):
+    validate_id(ident, items)
+    folder = config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    # Replace atomically so startup never reads a partially written ID.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as saved:
+            temporary = Path(saved.name)
+            saved.write(ident + "\n")
+        temporary.replace(folder / "default")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"Wallpaper padrão definido: {items[ident][0]} ({ident}). Será aplicado ao iniciar a sessão.")
+
+
+def libraries():
+    home = Path.home()
+    roots = [
+        home / ".local/share/Steam",
+        home / ".steam/steam",
+        home / ".steam/root",
+        home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        home / "snap/steam/common/.local/share/Steam",
+    ]
+    for root in roots[:]:
+        config = root / "steamapps/libraryfolders.vdf"
+        if config.is_file():
+            for value in re.findall(r'"path"\s+("(?:\\.|[^"\\])*")', config.read_text()):
+                roots.append(Path(json.loads(value)))
+    return list(dict.fromkeys(root.resolve() for root in roots if root.is_dir()))
+
+
+def wallpapers():
+    items = {}
+    roots = libraries()
+    engines = [root / "steamapps/common/wallpaper_engine" for root in roots]
+    assets = next((engine / "assets" for engine in engines if (engine / "assets").is_dir()), None)
+    for root in roots:
+        folders = [
+            root / "steamapps/workshop/content/431960",
+            root / "steamapps/common/wallpaper_engine/projects/defaultprojects",
+            root / "steamapps/common/wallpaper_engine/projects/myprojects",
+        ]
+        for folder in folders:
+            for project in sorted(folder.glob("*/project.json")):
+                ident = project.parent.name
+                try:
+                    metadata = json.loads(project.read_text(encoding="utf-8-sig"))
+                    title = metadata.get("title") or ident
+                except (OSError, ValueError, AttributeError):
+                    title = ident
+                title = " ".join(str(title).split())
+                items.setdefault(ident, (title, project.parent))
+    return items, assets
+
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=20)
+
+
+def checked(args):
+    result = run(args)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Falha ao executar o comando.")
+    return result.stdout
+
+
+def stop():
+    state = checked(["systemctl", "--user", "show", UNIT, "--property=LoadState", "--value"]).strip()
+    if state != "not-found":
+        checked(["systemctl", "--user", "stop", UNIT])
+
+
+def apply(ident, items, assets):
+    validate_id(ident, items)
+    engine = shutil.which("linux-wallpaperengine")
+    if not engine:
+        raise RuntimeError("O comando linux-wallpaperengine não está instalado.")
+    if not assets:
+        raise RuntimeError("Assets não encontrados. Instale o Wallpaper Engine no Steam.")
+    monitors = json.loads(checked(["hyprctl", "monitors", "-j"]))
+    screens = [monitor["name"] for monitor in monitors if not monitor.get("disabled", False)]
+    if not screens:
+        raise RuntimeError("Nenhum monitor ativo encontrado no Hyprland.")
+    title, path = items[ident]
+    command = [engine, "--silent", "--assets-dir", str(assets)]
+    config = config_dir() / "properties.json"
+    if config.is_file():
+        properties = json.loads(config.read_text()).get(ident, {})
+        for name, value in properties.items():
+            command.extend(["--set-property", f"{name}={value}"])
+    for screen in screens:
+        command.extend(["--screen-root", screen, "--bg", str(path)])
+    stop()
+    service = [
+        "systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}",
+        "--service-type=exec", "--expand-environment=no",
+    ]
+    for name in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER"):
+        if name in os.environ:
+            service.append(f"--setenv={name}={os.environ[name]}")
+    checked(service + ["--"] + command)
+    print(f"Wallpaper aplicado: {title} ({ident})")
+
+
+def main():
+    args = sys.argv[1:]
+    help_requested = args in (["-h"], ["--help"])
+    if help_requested or not (len(args) == 1 and args[0] != "default" or len(args) == 2 and args[0] == "default"):
+        print("Uso: wallpaper <id>   Aplica o wallpaper em todos os monitores ativos.\n"
+              "     wallpaper list   Lista os IDs e nomes dos wallpapers locais.\n"
+              "     wallpaper default <id>   Salva o wallpaper padrão para o início da sessão.\n"
+              "     wallpaper restore   Aplica o padrão salvo (usado na inicialização).\n"
+              "     wallpaper stop   Para o wallpaper animado.\n"
+              "Logs: journalctl --user -u wallpaper-cli.service")
+        return 0 if help_requested else 2
+    action = args[0]
+    if action == "stop":
+        stop()
+        print("Wallpaper animado parado.")
+        return 0
+    if action == "restore":
+        default = config_dir() / "default"
+        if not default.is_file():
+            return 0
+        ident = default.read_text(encoding="utf-8").strip()
+        if not ident:
+            raise RuntimeError("Wallpaper padrão vazio. Use 'wallpaper default <id>' para defini-lo.")
+    items, assets = wallpapers()
+    if action == "default":
+        set_default(args[1], items)
+        return 0
+    if action == "list":
+        if not items:
+            print("Nenhum wallpaper encontrado. Baixe wallpapers no Workshop do Steam.")
+            return 0
+        width = max(2, max(map(len, items)))
+        print(f"{'ID':<{width}}  NOME")
+        for ident, (title, _) in sorted(items.items(), key=lambda item: (item[1][0].casefold(), item[0])):
+            print(f"{ident:<{width}}  {title}")
+        return 0
+    apply(ident if action == "restore" else action, items, assets)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"wallpaper: {error}", file=sys.stderr)
+        sys.exit(1)
